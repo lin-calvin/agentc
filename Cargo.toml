@@ -10,6 +10,10 @@ description = "Headless Wayland compositor with an MCP server, built for agentic
 smithay = { version = "0.7", default-features = false, features = ["desktop", "wayland_frontend"] }
 serde_json = "1"
 png = "0.17"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+cairo-rs = { version = "0.18", default-features = false }
+libc = "0.2"
 xkbcommon = "0.8"
 
 [[bin]]

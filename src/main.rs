@@ -47,6 +47,7 @@ use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::socket::ListeningSocketSource;
 
 mod mcp;
+mod mirror;
 mod shim;
 mod textinput;
 mod ws;
@@ -155,6 +156,14 @@ struct Window {
     /// Block hashes of the last frame pushed to the client (used to compute deltas).
     sent_grid: Option<Vec<u64>>,
     sent_size: (i32, i32),
+    /// Bumped whenever the toplevel or one of its subsurfaces/popups commits a buffer.
+    content_seq: u64,
+}
+
+/// Selection change coming from an internal client, consumed by the mirror on the next tick.
+pub enum InternalSelection {
+    Clear,
+    Pull(Vec<String>),
 }
 
 struct GridCache {
@@ -386,6 +395,12 @@ pub struct Agent {
     output_global: GlobalId,
     default_size: (i32, i32),
     default_mode: WinMode,
+    /// Host desktop mirror, enabled with --mirror. Taken out for the duration of a pump
+    /// so the mirror can hold `&mut Agent` without aliasing.
+    mirror: Option<mirror::Mirror>,
+    pending_internal_selection: Option<InternalSelection>,
+    /// Internal window that currently owns keyboard focus (kept in sync with focus()).
+    focused: Option<u32>,
 }
 
 impl Agent {
@@ -462,6 +477,9 @@ impl Agent {
             output_global,
             default_size: (DW, DH),
             default_mode: WinMode::Maximized,
+            mirror: None,
+            pending_internal_selection: None,
+            focused: None,
         }
     }
 
@@ -747,6 +765,7 @@ impl Agent {
             st.states.set(xdg_toplevel::State::Activated);
         });
         t.send_configure();
+        self.focused = Some(id);
         true
     }
 
@@ -1276,6 +1295,10 @@ impl Agent {
     }
 
     fn tick(&mut self) {
+        if let Some(mut m) = self.mirror.take() {
+            m.pump(self);
+            self.mirror = Some(m);
+        }
         self.tick_n = self.tick_n.wrapping_add(1);
         if std::env::var_os("AGENTC_PROFILE").is_some()
             && self.tick_n % 300 == 0
@@ -1448,6 +1471,19 @@ impl CompositorHandler for Agent {
                 });
             }
         }
+        // Attribute this commit to the toplevel whose surface tree contains it, so the
+        // mirror only re-renders the window that actually changed.
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.toplevel.wl_surface().id() == root.id())
+        {
+            w.content_seq = w.content_seq.wrapping_add(1);
+        }
     }
 }
 
@@ -1465,6 +1501,21 @@ impl OutputHandler for Agent {}
 
 impl SelectionHandler for Agent {
     type SelectionUserData = String;
+
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty != smithay::wayland::selection::SelectionTarget::Clipboard || self.mirror.is_none() {
+            return;
+        }
+        self.pending_internal_selection = Some(match source {
+            Some(s) => InternalSelection::Pull(s.mime_types()),
+            None => InternalSelection::Clear,
+        });
+    }
 
     fn send_selection(
         &mut self,
@@ -1548,6 +1599,7 @@ impl XdgShellHandler for Agent {
             grid: None,
             sent_grid: None,
             sent_size,
+            content_seq: 0,
         });
         self.win_seq += 1;
         self.windows_log.push((
@@ -1576,8 +1628,12 @@ impl XdgShellHandler for Agent {
             .find(|w| w.toplevel == surface)
             .map(|w| w.id);
         if let Some(id) = dead {
+            let was_focused = self.focused == Some(id);
+            if was_focused {
+                self.focused = None;
+            }
             self.windows.retain(|w| w.id != id);
-            if self.active == id {
+            if self.active == id || was_focused {
                 if let Some(last) = self.windows.last().map(|w| w.id) {
                     self.focus(last);
                 }
@@ -1813,6 +1869,110 @@ fn char_to_key(ch: char) -> Option<(u32, bool)> {
 }
 
 impl Agent {
+    // ---- Host mirror bridge
+
+    pub(crate) fn mirror_focus(&mut self, id: u32) {
+        if self.focus(id) {
+            self.active = id;
+        }
+    }
+
+    pub(crate) fn mirror_set_host_clipboard(&mut self, text: String) {
+        self.set_clipboard(&text);
+    }
+
+    pub(crate) fn mirror_close(&mut self, id: u32) {
+        if let Some(w) = self.windows.iter().find(|w| w.id == id) {
+            w.toplevel.send_close();
+        }
+    }
+
+    pub(crate) fn mirror_pointer_motion(&mut self, id: u32, x: f64, y: f64) {
+        self.move_to(id, x, y);
+    }
+
+    pub(crate) fn mirror_pointer_button(
+        &mut self,
+        id: u32,
+        x: f64,
+        y: f64,
+        button: u32,
+        pressed: bool,
+    ) {
+        if self.focused != Some(id) {
+            self.focus(id);
+        }
+        self.active = id;
+        let Some((surface, lx, ly)) = self.target_at(id, x, y) else {
+            return;
+        };
+        let ox = x - lx;
+        let oy = y - ly;
+        let pointer = self.seat.get_pointer().unwrap();
+        let time = self.start.elapsed().as_millis() as u32;
+        pointer.motion(
+            self,
+            Some((surface.clone(), Point::from((0.0, 0.0)))),
+            &MotionEvent {
+                location: Point::from((lx, ly)),
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
+        if pressed {
+            self.grab = Some((surface, (ox, oy)));
+            if !self.held_buttons.contains(&button) {
+                self.held_buttons.push(button);
+            }
+        } else {
+            self.grab = None;
+            self.held_buttons.retain(|b| *b != button);
+        }
+        pointer.button(
+            self,
+            &ButtonEvent {
+                time,
+                button,
+                serial: SERIAL_COUNTER.next_serial(),
+                state: if pressed {
+                    smithay::backend::input::ButtonState::Pressed
+                } else {
+                    smithay::backend::input::ButtonState::Released
+                },
+            },
+        );
+        pointer.frame(self);
+    }
+
+    pub(crate) fn mirror_scroll(&mut self, id: u32, x: f64, y: f64, dy: f64) {
+        self.scroll(id, x, y, dy);
+    }
+
+    pub(crate) fn mirror_key(&mut self, id: u32, code: u32, pressed: bool) {
+        if self.focused != Some(id) {
+            self.focus(id);
+            self.active = id;
+        }
+        if let Some(kbd) = self.seat.get_keyboard() {
+            let time = self.start.elapsed().as_millis() as u32;
+            // Host wl_keyboard gives Linux evdev keycodes; smithay's xkbcommon Keycode
+            // expects XKB keycodes (evdev + 8).
+            kbd.input::<(), _>(
+                self,
+                Keycode::new(code.saturating_add(8)),
+                if pressed {
+                    SKeyState::Pressed
+                } else {
+                    SKeyState::Released
+                },
+                SERIAL_COUNTER.next_serial(),
+                time,
+                filter,
+            );
+        }
+    }
+
     /// Parse a combo like "CTRL+SHIFT+T" into (modifier xkb keycodes, main key, shift?).
     fn parse_combo(&self, combo: &str) -> Option<(Vec<u32>, u32, bool)> {
         let parts: Vec<&str> = combo
@@ -1991,9 +2151,10 @@ fn main() {
             println!(
                 "agentc — a headless Wayland compositor built for agents\n\n\
                  usage:\n  \
-                 agentc daemon [--http 127.0.0.1:7788] [--control PATH]   long-running: compositor + MCP + panel\n  \
-                 agentc mcp [--url URL]                                   stdio MCP relay, starts the daemon if needed\n  \
-                 agentc status                                            print the daemon URL\n  \
+                 agentc daemon [--http 127.0.0.1:7788] [--control PATH]\n      \
+                 [--mirror [--host-display NAME|/path]]                    long-running: compositor + MCP + panel\n      \
+                 agentc mcp [--url URL]                                   stdio MCP relay, starts the daemon if needed\n      \
+                 agentc status                                            print the daemon URL\n      \
                  agentc stop                                              stop the daemon\n"
             );
         }
@@ -2010,6 +2171,15 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn run_daemon(args: Vec<String>) {
     let http = flag(&args, "--http").unwrap_or_else(|| "127.0.0.1:7788".to_string());
+    let mirror_enabled = args.iter().any(|a| a == "--mirror");
+    // Resolve the host display before WAYLAND_DISPLAY is redirected to our own socket.
+    let host_display = flag(&args, "--host-display")
+        .or_else(|| {
+            std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "wayland-0".to_string());
 
     let sock = flag(&args, "--control")
         .map(std::path::PathBuf::from)
@@ -2029,6 +2199,15 @@ fn run_daemon(args: Vec<String>) {
     eprintln!("[agentc] WAYLAND_DISPLAY={socket_name}");
 
     let mut state = Agent::new(dh.clone(), socket_name);
+    if mirror_enabled {
+        match mirror::Mirror::new(&host_display) {
+            Ok(m) => {
+                eprintln!("[agentc] mirroring into host display {host_display}");
+                state.mirror = Some(m);
+            }
+            Err(e) => eprintln!("[agentc] mirror disabled ({host_display}): {e}"),
+        }
+    }
 
     handle
         .insert_source(listening, |stream, _, state: &mut Agent| {

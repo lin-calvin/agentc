@@ -42,7 +42,7 @@ cargo build --release
 # target/release/agentc
 ```
 
-Requires `libxkbcommon` (only for keymap handling). Everything else is pure Rust.
+Requires `libxkbcommon` (keymap handling) and `libcairo2` (titlebar drawing for `--mirror`). Everything else is pure Rust.
 
 ## Run
 
@@ -56,6 +56,28 @@ Requires `libxkbcommon` (only for keymap handling). Everything else is pure Rust
 The daemon writes its URL to `$XDG_RUNTIME_DIR/agentc.url` and listens on `127.0.0.1:7788` (next free port if taken).
 
 The daemon runs under `setsid`, so when the MCP client exits and the agent session ends, the desktop and its applications are still there next time.
+
+## Mirror into the host desktop
+
+By default agentc is fully headless. With `--mirror` it also opens a regular window on the host
+Wayland compositor for every internal toplevel:
+
+```bash
+agentc daemon --mirror [--host-display wayland-0]
+```
+
+- Each host window is a normal `xdg_toplevel` showing the same content as the internal virtual
+  screen, wrapped in a 28px client-side titlebar drawn by agentc (drag to move, click the X to
+  close the internal window).
+- Host pointer, wheel and keyboard input are forwarded in window-local coordinates; host focus
+  selects the corresponding internal window.
+- The text clipboard is bridged in both directions: copying in a host app then pasting in a
+  mirrored window works, and copying in an internal app makes the text available to host apps.
+- `--host-display` defaults to `WAYLAND_DISPLAY` captured before agentc redirects it, then
+  `wayland-0`; it accepts either a display name or an absolute socket path.
+
+Without `--mirror` no host connection is opened and behavior is unchanged. Primary selection
+(middle-click paste), drag-and-drop and non-text clipboard formats are not bridged.
 
 ## npm packaging
 
@@ -167,6 +189,7 @@ The stream encodes only the changed rectangle and switches to RGB (the canvas is
 - **X11 applications** need an external bridge such as [`xwayland-satellite`](https://github.com/Supreeeme/xwayland-satellite). None is bundled.
 - **GTK3 menus** do not open under this compositor (they never create an `xdg_popup`); Chromium and GTK4 menus do.
 - **Text input** is not implemented. `type` with non-ASCII goes through clipboard paste, which means terminals need `Ctrl+Shift+V` (handled automatically by app id).
+- **Host clipboard mirroring** is text-only: images, file lists, primary selection (middle-click) and drag-and-drop are not bridged.
 - Experimental. The control protocol is internal and versioned only by "rebuild both halves".
 
 ## License
